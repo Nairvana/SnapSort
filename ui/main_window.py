@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QSize, Qt
+from PyQt6.QtCore import QEvent, QRectF, QSize, QTimer, Qt
+from PyQt6.QtGui import QColor, QPainter, QPainterPath
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -19,6 +20,7 @@ from app.bootstrap import StartupReport
 from data.db import Database
 from ui.icons import app_icon, nav_icon
 from ui.pages.duplicates_page import DuplicatesPage
+from ui.pages.grouping_page import GroupingPage
 from ui.pages.history_page import HistoryPage
 from ui.pages.logs_page import LogsPage
 from ui.pages.plan_page import PlanPage
@@ -37,6 +39,7 @@ PAGE_NAMES = (
     "扫描",
     "整理规则",
     "整理计划",
+    "查找分组",
     "重复检测",
     "快照历史",
     "统计报表",
@@ -48,6 +51,7 @@ NAV_ICONS = (
     "scan",
     "rules",
     "plan",
+    "group",
     "duplicates",
     "history",
     "report",
@@ -55,11 +59,12 @@ NAV_ICONS = (
     "transfer",
     "logs",
 )
-NAV_GROUPS = {0: "工作区", 6: "应用"}
+NAV_GROUPS = {0: "工作区", 7: "应用"}
 
 
 _RESIZE_THICKNESS = 5
 _RESIZE_CORNER = 12
+_WINDOW_RADIUS = 14.0
 
 
 class _ResizeHandle(QWidget):
@@ -87,6 +92,7 @@ class MainWindow(QMainWindow):
         self._styled_widgets: dict[QWidget, str] = {}
         self.setWindowTitle(f"SnapSort {__version__}")
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMinimumSize(760, 520)
         self._apply_default_geometry()
 
@@ -148,6 +154,7 @@ class MainWindow(QMainWindow):
         self.scan_page = ScanPage(database, self.pages)
         self.rules_page = RulesPage(database, self.pages)
         self.plan_page = PlanPage(database, self.pages)
+        self.grouping_page = GroupingPage(database, self.pages)
         self.duplicates_page = DuplicatesPage(database, self.pages)
         self.report_page = ReportPage(database, self.pages)
         self.history_page = HistoryPage(database, report, self.pages)
@@ -157,6 +164,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.scan_page)
         self.pages.addWidget(self.rules_page)
         self.pages.addWidget(self.plan_page)
+        self.pages.addWidget(self.grouping_page)
         self.pages.addWidget(self.duplicates_page)
         self.pages.addWidget(self.history_page)
         self.pages.addWidget(self.report_page)
@@ -167,11 +175,15 @@ class MainWindow(QMainWindow):
         style_views(self)
 
         self.scan_page.workspace_changed.connect(self._on_workspace_changed)
+        self.scan_page.workspace_loaded.connect(self._on_workspace_loaded)
+        self.grouping_page.plan_created.connect(self._on_group_plan_created)
+        self.plan_page.controller.completed.connect(self._on_plan_finished)
         self.settings_page.theme_changing.connect(self._begin_theme_transition)
         self.settings_page.theme_changed.connect(self._on_theme_changed)
         workspace_id = self.scan_page.workspace_id
         self.rules_page.set_workspace(workspace_id)
         self.plan_page.set_workspace(workspace_id)
+        self.grouping_page.set_workspace(workspace_id)
         self.duplicates_page.set_workspace(workspace_id)
         self.report_page.set_workspace(workspace_id)
         self.transfer_page.set_workspace(workspace_id)
@@ -193,6 +205,7 @@ class MainWindow(QMainWindow):
             f"数据目录 {self.report.data_dir}　·　Git {git_state}"
         )
         self._apply_theme_scope(all_pages=True)
+        self._sync_window_corners()
 
     def _apply_theme_scope(self, *, all_pages: bool = False) -> None:
         qss = current_stylesheet()
@@ -227,9 +240,30 @@ class MainWindow(QMainWindow):
     def _on_workspace_changed(self, workspace_id: int) -> None:
         self.rules_page.set_workspace(workspace_id)
         self.plan_page.set_workspace(workspace_id)
+        self.grouping_page.set_workspace(workspace_id)
         self.duplicates_page.set_workspace(workspace_id)
         self.report_page.set_workspace(workspace_id)
         self.transfer_page.set_workspace(workspace_id)
+
+    def _on_workspace_loaded(self, workspace_id: int) -> None:
+        self.grouping_page.on_workspace_loaded(workspace_id)
+
+    def _on_plan_finished(self, _result) -> None:
+        self.grouping_page.invalidate()
+
+    def _on_group_plan_created(self, plan_id: int, preview) -> None:
+        workspace_id = self.grouping_page.workspace_id
+        if workspace_id is None:
+            return
+        if self.plan_page.workspace_id != workspace_id:
+            self.plan_page.set_workspace(workspace_id)
+        self.nav.setCurrentRow(2)
+        self.plan_page.open_preview(
+            workspace_id,
+            preview,
+            plan_id=plan_id,
+            note="来自“查找分组”",
+        )
 
     def _on_theme_changed(self) -> None:
         self._apply_theme_scope()
@@ -248,7 +282,7 @@ class MainWindow(QMainWindow):
                     tokens.text_muted,
                 )
             )
-        self.report_page.reload()
+        self.report_page.reload_if_visible()
         self.logs_page.refresh_theme()
         if self._theme_wipe is not None:
             self._theme_wipe.reveal()
@@ -282,6 +316,21 @@ class MainWindow(QMainWindow):
             self.showNormal()
         else:
             self.showMaximized()
+        self._sync_window_corners()
+        QTimer.singleShot(0, self._sync_window_corners)
+
+    def _sync_window_corners(self) -> None:
+        maximized = self.isMaximized() or self.isFullScreen()
+        self.backdrop.set_rounded(not maximized)
+        value = "true" if maximized else "false"
+        for widget in (self.title_bar, self.statusBar()):
+            if widget.property("windowMaximized") == value:
+                continue
+            widget.setProperty("windowMaximized", value)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            widget.update()
+        self.update()
 
     def _create_resize_handles(self) -> list[_ResizeHandle]:
         edge = Qt.Edge
@@ -323,6 +372,17 @@ class MainWindow(QMainWindow):
             if not hidden:
                 handle.raise_()
 
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        rounded = not (self.isMaximized() or self.isFullScreen())
+        radius = _WINDOW_RADIUS if rounded else 0.0
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), radius, radius)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillPath(path, QColor(current_tokens().window))
+        painter.end()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._layout_resize_handles()
@@ -334,6 +394,8 @@ class MainWindow(QMainWindow):
             maximized = self.isMaximized() or self.isFullScreen()
             self.title_bar.set_maximized(maximized)
             self._layout_resize_handles()
+            self._sync_window_corners()
+            QTimer.singleShot(0, self._sync_window_corners)
         super().changeEvent(event)
 
     def _on_page_changed(self, index: int) -> None:
@@ -345,8 +407,6 @@ class MainWindow(QMainWindow):
             self._styled_widgets[page] = mode
         if page is self.rules_page:
             self.rules_page.reload()
-        elif page is self.report_page:
-            self.report_page.reload()
         elif page is self.transfer_page:
             self.transfer_page.refresh_recent()
         elif page is self.logs_page:

@@ -300,7 +300,8 @@ QMainWindow, QDialog {
     background-color: @window;
 }
 QMainWindow {
-    border: 1px solid @border;
+    background-color: transparent;
+    border: none;
 }
 QStackedWidget {
     background-color: @window;
@@ -309,6 +310,12 @@ QStackedWidget {
 QWidget#titleBar {
     background-color: @sidebar;
     border-bottom: 1px solid @border;
+    border-top-left-radius: 14px;
+    border-top-right-radius: 14px;
+}
+QWidget#titleBar[windowMaximized="true"] {
+    border-top-left-radius: 0px;
+    border-top-right-radius: 0px;
 }
 QLabel#titleText {
     font-size: 14px;
@@ -782,8 +789,14 @@ QTextBrowser {
 QStatusBar {
     background-color: @card;
     border-top: 1px solid @border;
+    border-bottom-left-radius: 14px;
+    border-bottom-right-radius: 14px;
     color: @text_muted;
     font-size: 11px;
+}
+QStatusBar[windowMaximized="true"] {
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
 }
 QStatusBar::item {
     border: none;
@@ -829,8 +842,9 @@ QWidget#footerBar, QStackedWidget {
     background-color: transparent;
 }
 QStatusBar {
-    background-color: #66FFFFFF;
-    border-top: 1px solid #8CFFFFFF;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 #E9F0F9, stop:0.3 #F0F5FC, stop:1 #F0F5FC);
+    border-top: none;
 }
 
 QGroupBox {

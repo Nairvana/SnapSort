@@ -58,37 +58,143 @@ def test_model_and_proxy(qtbot) -> None:
     proxy = PathFilterProxy()
     proxy.setSourceModel(model)
     assert proxy.rowCount() == 2
+    assert proxy.matched_files == 0
 
     proxy.set_needle("b.md")
     assert proxy.rowCount() == 1
+    assert proxy.matched_files == 1
     proxy.set_needle("DOCS/")
     assert proxy.rowCount() == 1
+    assert proxy.matched_files == 1
     proxy.set_needle("")
     assert proxy.rowCount() == 2
+    assert proxy.matched_files == 0
+
+
+def test_filter_recomputes_when_model_resets(qtbot) -> None:
+    model = FileTreeModel()
+    proxy = PathFilterProxy()
+    proxy.setSourceModel(model)
+
+    model.load(ROWS)
+    proxy.set_needle("b.md")
+    assert proxy.matched_files == 1
+    assert proxy.rowCount() == 1
+
+    model.load([("docs/c.txt", ".txt", 1, 0, False)])
+    assert proxy.matched_files == 0
+    assert proxy.rowCount() == 0
+
+
+def test_scan_page_loads_index_in_background(database, tmp_path, qtbot) -> None:
+    from app.services.scanning import ScanService
+    from data.repositories import workspaces
+
+    root = tmp_path / "root"
+    root.mkdir()
+    for index in range(300):
+        (root / f"file_{index:04d}.txt").write_text("x", encoding="utf-8")
+    with database.session() as conn:
+        workspace_id = workspaces.get_or_create(conn, root)
+    ScanService(database).scan(workspace_id)
+
+    page = ScanPage(database)
+    qtbot.addWidget(page)
+    page.open_path(str(root))
+    qtbot.waitUntil(lambda: not page.loading, timeout=10_000)
+
+    assert page.model.file_count == 300
+    assert page.workspace_id == workspace_id
+    assert page.count_label.text() == "300 条记录"
 
 
 def test_main_window_navigation(database, tmp_path, qtbot) -> None:
     window = MainWindow(database, make_report(tmp_path))
     qtbot.addWidget(window)
 
-    assert window.pages.count() == 9
+    assert window.pages.count() == 10
     assert "SnapSort" in window.windowTitle()
     assert window.findChild(QWidget, "sidebar") is not None
-    assert window.nav.count() == 9
+    assert window.nav.count() == 10
     assert not window.nav.item(0).icon().isNull()
-    assert window.nav.item(7).text() == "手机传输"
-    assert window.nav.item(8).text() == "运行日志"
+    assert window.nav.item(8).text() == "手机传输"
+    assert window.nav.item(9).text() == "运行日志"
 
     window.nav.setCurrentRow(2)
     assert window.pages.currentIndex() == 2
     assert window.pages.widget(1) is window.rules_page
     assert window.pages.widget(2) is window.plan_page
-    assert window.pages.widget(3) is window.duplicates_page
-    assert window.pages.widget(5) is window.report_page
-    assert window.pages.widget(7) is window.transfer_page
-    assert window.pages.widget(8) is window.logs_page
+    assert window.pages.widget(3) is window.grouping_page
+    assert window.pages.widget(4) is window.duplicates_page
+    assert window.pages.widget(6) is window.report_page
+    assert window.pages.widget(8) is window.transfer_page
+    assert window.pages.widget(9) is window.logs_page
     window.nav.setCurrentRow(0)
     assert window.pages.currentWidget() is window.scan_page
+
+
+def test_grouping_plan_navigates_to_plan_page(
+    database, tmp_path, monkeypatch, qtbot
+) -> None:
+    from PyQt6.QtWidgets import QMessageBox
+
+    from app.services.scanning import ScanService
+    from data.repositories import settings as settings_repo
+    from data.repositories import workspaces as workspace_repo
+
+    root = tmp_path / "grouping-files"
+    root.mkdir()
+    for rel, content in (
+        ("Alpha_one.txt", "one"),
+        ("Alpha_two.txt", "two"),
+        ("Alpha_three.txt", "three"),
+    ):
+        (root / rel).write_text(content, encoding="utf-8")
+    with database.session() as conn:
+        workspace_id = workspace_repo.get_or_create(conn, root)
+        settings_repo.set(conn, "workspace.last_id", workspace_id)
+    ScanService(database).scan(workspace_id)
+
+    window = MainWindow(database, make_report(tmp_path))
+    qtbot.addWidget(window)
+    window.show()
+    window.nav.setCurrentRow(3)
+    page = window.grouping_page
+    qtbot.waitUntil(
+        lambda: not page.loading and len(page.entries) == 3,
+        timeout=10_000,
+    )
+
+    page.prefix_edit.setText("Alpha")
+    assert page.find_manual() is True
+    with qtbot.waitSignal(page.plan_created, timeout=5_000):
+        plan_id = page.create_manual_plan()
+
+    assert plan_id is not None
+    assert window.pages.currentWidget() is window.plan_page
+    assert window.plan_page.plan_id == plan_id
+    assert window.plan_page.model.rowCount() == 3
+    assert window.plan_page.preview is not None
+    assert window.plan_page.execute_button.isEnabled() is True
+
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes
+    )
+    with qtbot.waitSignal(window.plan_page.controller.completed, timeout=60_000):
+        assert window.plan_page.execute_plan() is True
+    assert (root / "Alpha" / "Alpha_one.txt").exists()
+
+    with qtbot.waitSignal(window.plan_page.controller.completed, timeout=60_000):
+        assert window.plan_page.undo_plan() is True
+    assert (root / "Alpha_one.txt").exists()
+
+    window.nav.setCurrentRow(3)
+    qtbot.waitUntil(
+        lambda: not page.loading
+        and any(entry.rel_path == "Alpha_one.txt" for entry in page.entries),
+        timeout=10_000,
+    )
+    assert all(entry.rel_path != "Alpha/Alpha_one.txt" for entry in page.entries)
 
 
 def test_main_window_shares_workspace_with_pages(database, tmp_path, qtbot) -> None:
@@ -103,6 +209,7 @@ def test_main_window_shares_workspace_with_pages(database, tmp_path, qtbot) -> N
     window.scan_page.open_path(str(root))
     assert window.rules_page.workspace_id == window.scan_page.workspace_id
     assert window.plan_page.workspace_id == window.scan_page.workspace_id
+    assert window.grouping_page.workspace_id == window.scan_page.workspace_id
     assert window.duplicates_page.workspace_id == window.scan_page.workspace_id
     assert window.report_page.workspace_id == window.scan_page.workspace_id
     assert window.transfer_page.workspace_id == window.scan_page.workspace_id
@@ -128,6 +235,7 @@ def test_scan_page_indexes_and_refreshes_table(database, tmp_path, qtbot) -> Non
         assert page.start_scan()
 
     outcome = blocker.args[0]
+    qtbot.waitUntil(lambda: page.model.rowCount() == 1, timeout=10_000)
     assert outcome.inserted == 1
     assert page.model.rowCount() == 1
     assert "扫描完成" in page.result_label.text()
@@ -159,11 +267,19 @@ def test_main_window_frameless_shell(database, tmp_path, qtbot) -> None:
     assert window.isMaximized()
     assert window.title_bar.max_button._symbol == "restore"
     assert not any(handle.isVisible() for handle in window._resize_handles)
+    qtbot.waitUntil(
+        lambda: window.title_bar.property("windowMaximized") == "true", timeout=2000
+    )
+    assert window.backdrop._rounded is False
 
     window._toggle_maximize()
     qtbot.wait(50)
     assert not window.isMaximized()
     assert window.title_bar.max_button._symbol == "maximize"
+    qtbot.waitUntil(
+        lambda: window.title_bar.property("windowMaximized") == "false", timeout=2000
+    )
+    assert window.backdrop._rounded is True
 
 
 def test_main_window_allows_resizing(database, tmp_path, qtbot) -> None:
@@ -186,6 +302,7 @@ def test_scan_page_opens_file(database, tmp_path, monkeypatch, qtbot) -> None:
     page = ScanPage(database)
     qtbot.addWidget(page)
     page.open_path(str(root))
+    qtbot.waitUntil(lambda: not page.loading, timeout=10_000)
     page.model.load([("a.txt", ".txt", 5, 0, False)])
 
     opened: list[str] = []
@@ -346,7 +463,7 @@ def test_theme_switch_restyles_scope_without_app_stylesheet(
     window = MainWindow(database, make_report(tmp_path))
     qtbot.addWidget(window)
     window.show()
-    window.nav.setCurrentRow(6)
+    window.nav.setCurrentRow(7)
     app_style_before = app.styleSheet()
     try:
         window.settings_page._apply_theme("dark")
@@ -372,7 +489,7 @@ def test_glass_theme_restyles_scope_and_backdrop(database, tmp_path, qtbot) -> N
     window = MainWindow(database, make_report(tmp_path))
     qtbot.addWidget(window)
     window.show()
-    window.nav.setCurrentRow(6)
+    window.nav.setCurrentRow(7)
     try:
         window.settings_page._apply_theme("glass")
         assert theme.current_tokens() is theme.GLASS
@@ -385,7 +502,7 @@ def test_glass_theme_restyles_scope_and_backdrop(database, tmp_path, qtbot) -> N
 
         window.settings_page._apply_theme("light")
         assert window.backdrop._mode == "light"
-        window.nav.setCurrentRow(6)
+        window.nav.setCurrentRow(7)
         assert "qlineargradient" not in window.settings_page.styleSheet()
     finally:
         window.hide()

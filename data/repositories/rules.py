@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 import time
 from typing import Sequence
 
-from core.rules import Rule, match_to_dict, rule_from_row
+from core.rules import Rule, rule_from_row, rule_to_json
 
 _SELECT = (
     "SELECT id, workspace_id, name, priority, enabled, match_json, target_template, created_at "
@@ -32,8 +31,7 @@ def get(conn: sqlite3.Connection, rule_id: int) -> sqlite3.Row | None:
 
 def save(conn: sqlite3.Connection, workspace_id: int, rule: Rule) -> int:
     """Insert when the rule has no id, otherwise update the existing row."""
-    payload = match_to_dict(rule.match)
-    match_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    match_json = rule_to_json(rule)
     name = rule.name.strip() or "未命名规则"
     template = rule.target_template.strip()
     if not template:

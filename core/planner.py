@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 from common.errors import RuleValidationError
@@ -37,6 +38,7 @@ class PlanPreview:
     unmatched: int = 0
     total_files: int = 0
     warnings: list[str] = field(default_factory=list)
+    now: float = 0.0
 
     @property
     def move_count(self) -> int:
@@ -86,7 +88,8 @@ def build_preview(
     now: float | None = None,
 ) -> PlanPreview:
     """First enabled rule with the lowest priority number wins; collisions get suffixes."""
-    preview = PlanPreview(total_files=len(entries))
+    moment = time.time() if now is None else float(now)
+    preview = PlanPreview(total_files=len(entries), now=moment)
     active = sorted(
         (rule for rule in rules if rule.enabled),
         key=lambda item: (item.priority, item.id if item.id is not None else 0),
@@ -102,13 +105,13 @@ def build_preview(
             preview.skipped.append(SkippedFile(entry.rel_path, "云端占位符，未下载到本地"))
             continue
 
-        matched = next((rule for rule in active if rule.matches(entry, now=now)), None)
+        matched = next((rule for rule in active if rule.matches(entry, now=moment)), None)
         if matched is None:
             preview.unmatched += 1
             continue
 
         try:
-            target = matched.target_for(entry)
+            target = matched.target_for(entry, now=moment)
         except RuleValidationError as exc:
             preview.warnings.append(f"规则「{matched.name}」：{exc}")
             preview.skipped.append(SkippedFile(entry.rel_path, f"规则模板无效：{exc}"))

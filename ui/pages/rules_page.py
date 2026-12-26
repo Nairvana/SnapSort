@@ -3,6 +3,7 @@ from __future__ import annotations
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -12,15 +13,29 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from core.rules import Rule, RuleMatch, default_rules, normalize_extension
+from core.rules import (
+    PARENT_DIMENSION_KEY,
+    TIME_DIMENSION_KEY,
+    TYPE_DIMENSION_KEY,
+    Dimension,
+    Rule,
+    RuleMatch,
+    default_rules,
+    normalize_extension,
+    validate_dimensions,
+    validate_template,
+)
+from common.errors import RuleValidationError
 from data.db import Database
 from data.repositories import rules as rule_repo
 from data.repositories import settings as settings_repo
@@ -29,11 +44,13 @@ from ui.widgets.messages import set_message
 from ui.widgets.page_header import PageHeader
 
 _PLACEHOLDER_HELP = (
-    "可用占位符：{category} {ext} {extdot} {name} {stem} {yyyy} {yy} {mm} {dd} {date}\n"
-    "示例：{category}/{yyyy}-{mm}/{name}"
+    "内置占位符：{category} {ext} {extdot} {name} {stem} {yyyy} {yy} {mm} {dd} {date}\n"
+    "分类维度占位符：{时间} {类型} {父目录}（仅启用后可用）\n"
+    "相对分组的基准时间是生成计划时的时间。\n"
+    "示例：{时间}/{类型}/{name}"
 )
 
-_COLUMNS = ("优先级", "规则名称", "匹配条件", "目标模板", "启用")
+_COLUMNS = ("优先级", "规则名称", "适用范围与分类", "目标模板", "启用")
 
 
 class RuleDialog(QDialog):
@@ -42,69 +59,149 @@ class RuleDialog(QDialog):
     def __init__(self, rule: Rule | None, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("编辑规则" if rule else "新建规则")
-        self.resize(520, 420)
+        self.resize(660, 720)
         self._rule_id = rule.id if rule else None
         self.result_rule: Rule | None = None
 
-        source = rule or Rule(None, "", 100, True, RuleMatch(), "{category}/{yyyy}/{name}")
-        form = QFormLayout(self)
-        form.setContentsMargins(18, 18, 18, 16)
-        form.setSpacing(8)
+        default_dimensions = (
+            Dimension(TIME_DIMENSION_KEY, "time.calendar", {"grain": "year"}),
+            Dimension(TYPE_DIMENSION_KEY, "type.category", {}),
+        )
+        source = rule or Rule(
+            None,
+            "",
+            100,
+            True,
+            RuleMatch(),
+            "{时间}/{类型}/{name}",
+            default_dimensions,
+        )
 
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(10)
+
+        common = QFormLayout()
+        common.setSpacing(8)
         self.name_edit = QLineEdit(source.name, self)
-        form.addRow("名称", self.name_edit)
-
+        common.addRow("名称", self.name_edit)
         self.priority_spin = QSpinBox(self)
         self.priority_spin.setRange(1, 9999)
         self.priority_spin.setValue(source.priority)
-        form.addRow("优先级", self.priority_spin)
-
+        common.addRow("优先级", self.priority_spin)
         self.enabled_check = QCheckBox("启用这条规则", self)
         self.enabled_check.setChecked(source.enabled)
-        form.addRow("", self.enabled_check)
+        common.addRow("", self.enabled_check)
+        root.addLayout(common)
 
-        self.ext_edit = QLineEdit("、".join(source.match.exts), self)
-        self.ext_edit.setPlaceholderText("留空表示不限，例如 jpg, png")
-        form.addRow("扩展名", self.ext_edit)
+        self.tabs = QTabWidget(self)
+        classify = QWidget(self.tabs)
+        cform = QFormLayout(classify)
+        cform.setContentsMargins(12, 12, 12, 12)
+        cform.setSpacing(8)
+        self._classify_form = cform
 
-        self.name_glob_edit = QLineEdit(source.match.name_glob, self)
-        self.name_glob_edit.setPlaceholderText("支持 * 和 ?，例如 IMG_*")
-        form.addRow("文件名匹配", self.name_glob_edit)
+        self.time_mode = QComboBox(self)
+        self.time_mode.addItem("不启用时间分组", "")
+        self.time_mode.addItem("日历分组", "calendar")
+        self.time_mode.addItem("相对分组", "relative")
+        cform.addRow("时间分组", self.time_mode)
 
-        self.path_glob_edit = QLineEdit(source.match.path_glob, self)
-        self.path_glob_edit.setPlaceholderText("相对根目录，例如 downloads/*")
-        form.addRow("路径匹配", self.path_glob_edit)
+        self.time_grain = QComboBox(self)
+        self.time_grain.addItem("年", "year")
+        self.time_grain.addItem("季度", "quarter")
+        self.time_grain.addItem("月", "month")
+        cform.addRow("日期粒度", self.time_grain)
 
-        self.in_dirs_edit = QLineEdit("、".join(source.match.in_dirs), self)
-        self.in_dirs_edit.setPlaceholderText("只处理这些目录下的文件，用、分隔")
-        form.addRow("限定目录", self.in_dirs_edit)
+        self.type_mode = QComboBox(self)
+        self.type_mode.addItem("不启用类型分类", "")
+        self.type_mode.addItem("内置类型（图片/文档/视频…）", "category")
+        self.type_mode.addItem("自定义扩展名映射", "mapping")
+        cform.addRow("类型分类", self.type_mode)
 
-        self.not_in_dirs_edit = QLineEdit("、".join(source.match.not_in_dirs), self)
-        self.not_in_dirs_edit.setPlaceholderText("排除这些目录，用、分隔")
-        form.addRow("排除目录", self.not_in_dirs_edit)
+        self.type_mapping_edit = QPlainTextEdit(self)
+        self.type_mapping_edit.setPlaceholderText(
+            "每行一个标签，例如：\n设计: psd, ai, sketch\n文档: doc, docx, pdf"
+        )
+        self.type_mapping_edit.setFixedHeight(86)
+        cform.addRow("类型映射", self.type_mapping_edit)
 
-        self.top_level_check = QCheckBox("只处理根目录第一层的文件", self)
-        self.top_level_check.setChecked(source.match.top_level_only)
-        form.addRow("", self.top_level_check)
+        self.type_fallback_edit = QLineEdit("其他", self)
+        cform.addRow("未匹配类型", self.type_fallback_edit)
 
-        self.min_mb_spin = _megabyte_spin(source.match.min_size, self)
-        form.addRow("最小 MB", self.min_mb_spin)
+        self.parent_mode = QComboBox(self)
+        self.parent_mode.addItem("不启用父目录", "")
+        self.parent_mode.addItem("使用父目录名", "parent")
+        cform.addRow("父目录分组", self.parent_mode)
 
-        self.max_mb_spin = _megabyte_spin(source.match.max_size, self)
-        form.addRow("最大 MB", self.max_mb_spin)
-
-        self.older_days_spin = QSpinBox(self)
-        self.older_days_spin.setRange(0, 36500)
-        self.older_days_spin.setValue(source.match.older_than_days or 0)
-        form.addRow("早于天前", self.older_days_spin)
+        self.parent_fallback_edit = QLineEdit("根目录", self)
+        cform.addRow("根目录标签", self.parent_fallback_edit)
 
         self.template_edit = QLineEdit(source.target_template, self)
-        form.addRow("目标模板", self.template_edit)
+        cform.addRow("目标模板", self.template_edit)
+        self.template_button = QPushButton("按维度生成模板", self)
+        self.template_button.setToolTip("按已启用的分类维度生成 {时间}/{类型}/{父目录}/{name}")
+        cform.addRow("", self.template_button)
 
         help_label = QLabel(_PLACEHOLDER_HELP, self)
         help_label.setWordWrap(True)
         help_label.setProperty("role", "hint")
-        form.addRow(help_label)
+        cform.addRow(help_label)
+
+        scope = QWidget(self.tabs)
+        sform = QFormLayout(scope)
+        sform.setContentsMargins(12, 12, 12, 12)
+        sform.setSpacing(8)
+        scope_hint = QLabel("以下条件只用于限定规则范围，可全部留空。", scope)
+        scope_hint.setWordWrap(True)
+        scope_hint.setProperty("role", "hint")
+        sform.addRow(scope_hint)
+
+        self.ext_edit = QLineEdit("、".join(source.match.exts), scope)
+        self.ext_edit.setPlaceholderText("留空表示不限，例如 jpg, png")
+        sform.addRow("扩展名", self.ext_edit)
+
+        self.name_glob_edit = QLineEdit(source.match.name_glob, scope)
+        self.name_glob_edit.setPlaceholderText("支持 * 和 ?，例如 IMG_*")
+        sform.addRow("文件名匹配", self.name_glob_edit)
+
+        self.path_glob_edit = QLineEdit(source.match.path_glob, scope)
+        self.path_glob_edit.setPlaceholderText("相对根目录，例如 downloads/*")
+        sform.addRow("路径匹配", self.path_glob_edit)
+
+        self.in_dirs_edit = QLineEdit("、".join(source.match.in_dirs), scope)
+        self.in_dirs_edit.setPlaceholderText("只处理这些目录下的文件，用、分隔")
+        sform.addRow("限定目录", self.in_dirs_edit)
+
+        self.not_in_dirs_edit = QLineEdit("、".join(source.match.not_in_dirs), scope)
+        self.not_in_dirs_edit.setPlaceholderText("排除这些目录，用、分隔")
+        sform.addRow("排除目录", self.not_in_dirs_edit)
+
+        self.top_level_check = QCheckBox("只处理根目录第一层的文件", scope)
+        self.top_level_check.setChecked(source.match.top_level_only)
+        sform.addRow("", self.top_level_check)
+
+        self.min_mb_spin = _megabyte_spin(source.match.min_size, scope)
+        sform.addRow("最小 MB", self.min_mb_spin)
+
+        self.max_mb_spin = _megabyte_spin(source.match.max_size, scope)
+        sform.addRow("最大 MB", self.max_mb_spin)
+
+        self.older_days_spin = QSpinBox(scope)
+        self.older_days_spin.setRange(0, 36500)
+        self.older_days_spin.setValue(source.match.older_than_days or 0)
+        sform.addRow("早于天前", self.older_days_spin)
+
+        self.tabs.addTab(classify, "分类维度")
+        self.tabs.addTab(scope, "适用范围")
+        root.addWidget(self.tabs, 1)
+
+        self.time_mode.currentIndexChanged.connect(self._sync_dimension_rows)
+        self.type_mode.currentIndexChanged.connect(self._sync_dimension_rows)
+        self.parent_mode.currentIndexChanged.connect(self._sync_dimension_rows)
+        self.template_button.clicked.connect(self._fill_template)
+        self._load_dimensions(source)
+        self._sync_dimension_rows()
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -116,7 +213,73 @@ class RuleDialog(QDialog):
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        root.addWidget(buttons)
+
+    @staticmethod
+    def _select_data(combo: QComboBox, value: str) -> None:
+        index = combo.findData(value)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+
+    def _load_dimensions(self, source: Rule) -> None:
+        by_key = {dimension.key: dimension for dimension in source.dimensions}
+        time_dim = by_key.get(TIME_DIMENSION_KEY)
+        if time_dim is not None and time_dim.fn == "time.calendar":
+            self._select_data(self.time_mode, "calendar")
+            self._select_data(self.time_grain, time_dim.params["grain"])
+        elif time_dim is not None and time_dim.fn == "time.relative":
+            self._select_data(self.time_mode, "relative")
+        else:
+            self._select_data(self.time_mode, "")
+
+        type_dim = by_key.get(TYPE_DIMENSION_KEY)
+        if type_dim is not None and type_dim.fn == "type.category":
+            self._select_data(self.type_mode, "category")
+        elif type_dim is not None and type_dim.fn == "type.mapping":
+            self._select_data(self.type_mode, "mapping")
+            self.type_mapping_edit.setPlainText(
+                "\n".join(
+                    f"{label}: {', '.join(exts)}"
+                    for label, exts in type_dim.params["mapping"]
+                )
+            )
+            self.type_fallback_edit.setText(type_dim.params["fallback"])
+        else:
+            self._select_data(self.type_mode, "")
+
+        parent_dim = by_key.get(PARENT_DIMENSION_KEY)
+        if parent_dim is not None and parent_dim.fn == "path.parent":
+            self._select_data(self.parent_mode, "parent")
+            self.parent_fallback_edit.setText(parent_dim.params["fallback"])
+        else:
+            self._select_data(self.parent_mode, "")
+
+    def _set_row_visible(self, widget: QWidget, visible: bool) -> None:
+        widget.setVisible(visible)
+        label = self._classify_form.labelForField(widget)
+        if label is not None:
+            label.setVisible(visible)
+
+    def _sync_dimension_rows(self) -> None:
+        self._set_row_visible(
+            self.time_grain, self.time_mode.currentData() == "calendar"
+        )
+        mapping = self.type_mode.currentData() == "mapping"
+        self._set_row_visible(self.type_mapping_edit, mapping)
+        self._set_row_visible(self.type_fallback_edit, mapping)
+        self._set_row_visible(
+            self.parent_fallback_edit, self.parent_mode.currentData() == "parent"
+        )
+
+    def _fill_template(self) -> None:
+        tokens: list[str] = []
+        if self.time_mode.currentData():
+            tokens.append("{时间}")
+        if self.type_mode.currentData():
+            tokens.append("{类型}")
+        if self.parent_mode.currentData():
+            tokens.append("{父目录}")
+        tokens.append("{name}")
+        self.template_edit.setText("/".join(tokens))
 
     def _on_accept(self) -> None:
         try:
@@ -125,6 +288,47 @@ class RuleDialog(QDialog):
             QMessageBox.warning(self, "规则不完整", str(exc))
             return
         self.accept()
+
+    def _build_dimensions(self) -> list[Dimension]:
+        dimensions: list[Dimension] = []
+        time_mode = self.time_mode.currentData()
+        if time_mode == "calendar":
+            dimensions.append(
+                Dimension(
+                    TIME_DIMENSION_KEY,
+                    "time.calendar",
+                    {"grain": self.time_grain.currentData()},
+                )
+            )
+        elif time_mode == "relative":
+            dimensions.append(Dimension(TIME_DIMENSION_KEY, "time.relative", {}))
+
+        type_mode = self.type_mode.currentData()
+        if type_mode == "category":
+            dimensions.append(Dimension(TYPE_DIMENSION_KEY, "type.category", {}))
+        elif type_mode == "mapping":
+            dimensions.append(
+                Dimension(
+                    TYPE_DIMENSION_KEY,
+                    "type.mapping",
+                    {
+                        "mapping": _parse_type_mapping(
+                            self.type_mapping_edit.toPlainText()
+                        ),
+                        "fallback": self.type_fallback_edit.text().strip() or "其他",
+                    },
+                )
+            )
+
+        if self.parent_mode.currentData() == "parent":
+            dimensions.append(
+                Dimension(
+                    PARENT_DIMENSION_KEY,
+                    "path.parent",
+                    {"fallback": self.parent_fallback_edit.text().strip() or "根目录"},
+                )
+            )
+        return dimensions
 
     def build_rule(self) -> Rule:
         match = RuleMatch(
@@ -151,6 +355,13 @@ class RuleDialog(QDialog):
         if match.min_size and match.max_size and match.min_size > match.max_size:
             raise ValueError("最小值不能大于最大值")
 
+        try:
+            dimensions = tuple(self._build_dimensions())
+            validate_dimensions(dimensions)
+            validate_template(template, {dimension.key for dimension in dimensions})
+        except RuleValidationError as exc:
+            raise ValueError(str(exc)) from exc
+
         rule = Rule(
             id=self._rule_id,
             name=self.name_edit.text().strip() or "未命名规则",
@@ -158,15 +369,46 @@ class RuleDialog(QDialog):
             enabled=self.enabled_check.isChecked(),
             match=match,
             target_template=template,
+            dimensions=dimensions,
         )
         self.result_rule = rule
         return rule
 
 
 def _split_list(text: str) -> list[str]:
-    for separator in ("、", ",", "，", ";", "\n"):
+    for separator in ("、", ",", "，", ";", "；", "\n"):
         text = text.replace(separator, "|")
     return [part.strip() for part in text.split("|") if part.strip()]
+
+
+def _parse_type_mapping(text: str) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    labels: set[str] = set()
+    for line_number, raw in enumerate(text.replace("；", "\n").splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        line = line.replace("：", ":")
+        if ":" not in line:
+            raise ValueError(f"类型映射第 {line_number} 行需要「标签: 扩展名」")
+        label, raw_exts = line.split(":", 1)
+        label = label.strip()
+        if not label:
+            raise ValueError(f"类型映射第 {line_number} 行缺少标签")
+        if label in labels:
+            raise ValueError(f"类型映射标签重复: {label}")
+        labels.add(label)
+        exts = tuple(
+            extension
+            for extension in (normalize_extension(part) for part in _split_list(raw_exts))
+            if extension
+        )
+        if not exts:
+            raise ValueError(f"类型映射「{label}」没有有效扩展名")
+        rows.append({"label": label, "exts": list(exts)})
+    if not rows:
+        raise ValueError("自定义类型映射不能为空")
+    return rows
 
 
 def _megabyte_spin(value: int | None, parent=None) -> QDoubleSpinBox:
@@ -195,7 +437,7 @@ class RulesPage(QWidget):
         layout.addWidget(
             PageHeader(
                 "整理规则",
-                "按优先级匹配文件并渲染目标路径；规则只影响后续生成的整理计划。",
+                "用分类维度生成目标路径，适用范围只用于限定文件；规则只影响后续计划。",
                 self,
             )
         )
@@ -295,7 +537,7 @@ class RulesPage(QWidget):
         values = (
             str(rule.priority),
             rule.name,
-            rule.match.describe(),
+            rule.describe(),
             rule.target_template,
             "是" if rule.enabled else "否",
         )

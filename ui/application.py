@@ -45,6 +45,7 @@ def run(argv: list[str] | None = None) -> int:
     )
     app.setApplicationName("SnapSort")
     app.setApplicationVersion(__version__)
+    app.setWindowIcon(app_icon())
 
     paths.activate()
     paths.ensure_app_dirs()
@@ -63,6 +64,7 @@ def run(argv: list[str] | None = None) -> int:
     instance.activated.connect(lambda: activated_early.append(True))
 
     splash = SplashScreen()
+    splash.setWindowIcon(app.windowIcon())
     splash.show_centered()
     app.processEvents()
 

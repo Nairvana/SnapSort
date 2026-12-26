@@ -37,6 +37,12 @@ _ICONS = {
         '<path d="M9 3.5h6v4H9z"/>'
         '<path d="M8.5 11h7M8.5 15h5.5"/>'
     ),
+    "group": (
+        '<rect x="3.5" y="4" width="7.5" height="6.5" rx="1.8"/>'
+        '<rect x="13" y="4" width="7.5" height="6.5" rx="1.8"/>'
+        '<rect x="3.5" y="13.5" width="7.5" height="6.5" rx="1.8"/>'
+        '<rect x="13" y="13.5" width="7.5" height="6.5" rx="1.8"/>'
+    ),
     "duplicates": (
         '<rect x="8.5" y="3.5" width="12" height="12" rx="2.5"/>'
         '<path d="M15.5 15.5v3a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/>'

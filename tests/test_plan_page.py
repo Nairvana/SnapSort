@@ -163,3 +163,30 @@ def test_reopens_latest_plan(database, workspace, monkeypatch, qtbot) -> None:
     assert reopened.plan_id == finished_plan
     assert "已完成" in reopened.summary_label.text()
     assert reopened.model.rowCount() == 3
+
+
+def test_reopens_saved_draft_as_executable(database, workspace, monkeypatch, qtbot) -> None:
+    database, workspace_id, root = workspace
+    page = make_page(database, workspace_id, category_rules())
+    qtbot.addWidget(page)
+    page.generate_preview()
+    plan_id = page.service.save_plan(workspace_id, page.preview, note="分组草稿")
+
+    reopened = PlanPage(database)
+    qtbot.addWidget(reopened)
+    reopened.set_workspace(workspace_id)
+
+    assert reopened.plan_id == plan_id
+    assert "草稿" in reopened.summary_label.text()
+    assert reopened.preview is not None
+    assert reopened.preview.move_count == 3
+    assert reopened.execute_button.isEnabled() is True
+    assert reopened.model.rowCount() == 3
+
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes
+    )
+    with qtbot.waitSignal(reopened.controller.completed, timeout=60_000):
+        assert reopened.execute_plan() is True
+    assert (root / "图片" / "IMG_1.jpg").exists()
+    assert (root / "文档" / "notes.txt").exists()

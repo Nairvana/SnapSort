@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from core.planner import build_preview, unique_target
-from core.rules import Rule, RuleMatch
+from core.rules import Dimension, Rule, RuleMatch
 from data.models import IndexedFile
 
 NS = 1_000_000_000
@@ -132,3 +132,50 @@ def test_unique_target_only_splits_the_last_extension() -> None:
     resolved = unique_target("deep/path/archive.tar.gz", {"deep/path/archive.tar.gz"})
     assert resolved == "deep/path/archive.tar (1).gz"
     assert unique_target("deep/path/.env", {"deep/path/.env"}) == "deep/path/.env (1)"
+
+
+def test_dimension_rule_generates_nested_targets() -> None:
+    dimensions = (
+        Dimension("时间", "time.calendar", {"grain": "month"}),
+        Dimension("类型", "type.category"),
+        Dimension("父目录", "path.parent"),
+    )
+    rules = [
+        Rule(
+            None,
+            "分类",
+            1,
+            True,
+            RuleMatch(),
+            "{时间}/{类型}/{父目录}/{name}",
+            dimensions,
+        )
+    ]
+    entries = [
+        make(1, "Projects/Alpha/photo.jpg", ".jpg"),
+        make(2, "Projects/Alpha/notes.txt", ".txt"),
+    ]
+    preview = build_preview(entries, rules, now=MTIME // NS)
+    assert {item.dst_rel for item in preview.items} == {
+        "2023/11/图片/Alpha/photo.jpg",
+        "2023/11/文档/Alpha/notes.txt",
+    }
+
+
+def test_relative_time_dimension_uses_frozen_preview_time() -> None:
+    rules = [
+        Rule(
+            None,
+            "时间",
+            1,
+            True,
+            RuleMatch(),
+            "{时间}/{name}",
+            (Dimension("时间", "time.relative"),),
+        )
+    ]
+    entries = [make(1, "photo.jpg", ".jpg")]
+    moment = MTIME // NS + 10 * 86400
+    preview = build_preview(entries, rules, now=moment)
+    assert preview.now == moment
+    assert preview.items[0].dst_rel == "最近30天/photo.jpg"

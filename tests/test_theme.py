@@ -22,6 +22,8 @@ def test_stylesheet_resolves_every_token() -> None:
         assert tokens.window in qss
         assert "QListWidget#nav" in qss
         assert 'QPushButton[variant="primary"]' in qss
+        assert "border-top-left-radius: 14px" in qss
+        assert 'QWidget#titleBar[windowMaximized="true"]' in qss
 
 
 def test_palette_follows_tokens() -> None:
@@ -43,6 +45,12 @@ def test_glass_stylesheet_frosts_surfaces() -> None:
     assert "qlineargradient" in qss
     assert "QWidget#footerBar, QStackedWidget" in qss
     assert "background-color: transparent" in qss
+    assert (
+        "QStatusBar {\n"
+        "    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,\n"
+        "        stop:0 #E9F0F9, stop:0.3 #F0F5FC, stop:1 #F0F5FC);\n"
+        "    border-top: none;"
+    ) in qss
     palette = theme.build_palette(theme.GLASS)
     assert palette.color(QPalette.ColorRole.Window).alpha() == 255
     assert palette.color(QPalette.ColorRole.Base).alpha() == 255

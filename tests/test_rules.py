@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from common.errors import RuleValidationError
 from common.winpath import sanitize_segment
 from core.rules import (
+    TIME_DIMENSION_KEY,
+    TYPE_DIMENSION_KEY,
+    Dimension,
     Rule,
     RuleMatch,
     category_for,
+    compute_dimensions,
     default_rules,
     match_from_dict,
     match_from_json,
@@ -15,11 +21,15 @@ from core.rules import (
     normalize_extension,
     render_target,
     rule_from_row,
+    rule_to_json,
+    validate_dimensions,
+    validate_template,
 )
 from data.models import IndexedFile
 
 NS = 1_000_000_000
 OLD = 1_600_000_000
+NOW = datetime(2026, 11, 18, 12, 0, 0).timestamp()
 
 
 def entry(rel="照片 A.JPG", ext=".jpg", size=1000, mtime=OLD, name=None) -> IndexedFile:
@@ -174,3 +184,138 @@ def test_rule_from_row() -> None:
     assert rule.id == 7
     assert rule.enabled is True
     assert rule.match.exts == (".jpg",)
+
+
+def _dimension_value(dimension: Dimension, mtime: int) -> str:
+    values = compute_dimensions(entry(mtime=mtime), (dimension,), now=NOW)
+    return values[dimension.key]
+
+
+def test_calendar_dimension_outputs_nested_paths() -> None:
+    mtime = int(datetime(2026, 9, 13, 12, 0, 0).timestamp())
+    assert _dimension_value(
+        Dimension("时间", "time.calendar", {"grain": "year"}), mtime
+    ) == "2026"
+    assert _dimension_value(
+        Dimension("时间", "time.calendar", {"grain": "quarter"}), mtime
+    ) == "2026/Q3"
+    assert _dimension_value(
+        Dimension("时间", "time.calendar", {"grain": "month"}), mtime
+    ) == "2026/09"
+
+    rule = Rule(
+        None,
+        "按月",
+        10,
+        True,
+        RuleMatch(),
+        "{时间}/{name}",
+        (Dimension("时间", "time.calendar", {"grain": "month"}),),
+    )
+    assert rule.target_for(entry(mtime=mtime)) == "2026/09/照片 A.JPG"
+
+
+def test_relative_time_buckets_are_exclusive() -> None:
+    dimension = Dimension("时间", "time.relative", {})
+    assert _dimension_value(dimension, int(NOW - 3 * 86400)) == "最近7天"
+    assert _dimension_value(dimension, int(NOW - 7 * 86400)) == "最近30天"
+    assert _dimension_value(dimension, int(NOW - 29 * 86400)) == "最近30天"
+    assert _dimension_value(dimension, int(NOW - 30 * 86400)) == "今年"
+    assert _dimension_value(dimension, int(NOW - 60 * 86400)) == "今年"
+    assert _dimension_value(
+        dimension, int(datetime(2025, 12, 31, 12, 0, 0).timestamp())
+    ) == "更早"
+    assert _dimension_value(dimension, int(NOW + 86400)) == "最近7天"
+
+
+def test_type_mapping_and_parent_dimensions() -> None:
+    mapping = Dimension(
+        "类型",
+        "type.mapping",
+        {
+            "mapping": [
+                {"label": "设计", "exts": ["psd", "AI"]},
+                {"label": "设计/素材", "exts": [".sketch"]},
+                {"label": "文档", "exts": ["doc"]},
+            ],
+            "fallback": "其他",
+        },
+    )
+    assert _dimension_value(mapping, OLD) == "其他"
+    assert compute_dimensions(
+        entry(ext=".psd"), (mapping,), now=NOW
+    )["类型"] == "设计"
+    assert compute_dimensions(
+        entry(ext=".ai"), (mapping,), now=NOW
+    )["类型"] == "设计"
+    assert compute_dimensions(
+        entry(ext=".sketch"), (mapping,), now=NOW
+    )["类型"] == "设计_素材"
+
+    parent = Dimension("父目录", "path.parent", {})
+    assert compute_dimensions(
+        entry(rel="Projects/Alpha/a.txt"), (parent,), now=NOW
+    )["父目录"] == "Alpha"
+    assert compute_dimensions(entry(rel="a.txt"), (parent,), now=NOW)["父目录"] == "根目录"
+
+
+def test_dimension_template_and_validation() -> None:
+    with pytest.raises(RuleValidationError):
+        validate_template("{时间}/{name}", ())
+    validate_template("{时间}/{name}", ("时间",))
+
+    with pytest.raises(RuleValidationError):
+        Dimension("name", "type.category")
+    with pytest.raises(RuleValidationError):
+        Dimension("时间", "time.unknown")
+    with pytest.raises(RuleValidationError):
+        Dimension("时间", "time.calendar", {"grain": "week"})
+    with pytest.raises(RuleValidationError):
+        validate_dimensions(
+            (
+                Dimension("时间", "time.calendar", {"grain": "year"}),
+                Dimension("时间", "time.relative", {}),
+            )
+        )
+
+
+def test_v2_rule_round_trip_and_legacy_payload() -> None:
+    dimensions = (
+        Dimension("时间", "time.calendar", {"grain": "quarter"}),
+        Dimension(
+            "类型",
+            "type.mapping",
+            {
+                "mapping": [{"label": "设计", "exts": ["psd", "ai"]}],
+                "fallback": "其他",
+            },
+        ),
+        Dimension("父目录", "path.parent", {"fallback": "未分组"}),
+    )
+    rule = Rule(
+        3,
+        "分类",
+        10,
+        True,
+        RuleMatch(exts=(".psd",)),
+        "{时间}/{类型}/{父目录}/{name}",
+        dimensions,
+    )
+    payload = rule_to_json(rule)
+    assert '"version": 2' in payload
+    restored = rule_from_row(
+        {
+            "id": 3,
+            "name": rule.name,
+            "priority": rule.priority,
+            "enabled": 1,
+            "match_json": payload,
+            "target_template": rule.target_template,
+        }
+    )
+    assert restored == rule
+
+    legacy = Rule(None, "旧规则", 20, True, RuleMatch(exts=(".jpg",)), "{category}/{name}")
+    legacy_payload = rule_to_json(legacy)
+    assert '"version"' not in legacy_payload
+    assert match_from_json(legacy_payload) == legacy.match

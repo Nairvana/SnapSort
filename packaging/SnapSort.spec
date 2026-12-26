@@ -34,7 +34,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[str(ROOT / "packaging" / "rthook_appid.py")],
+    runtime_hooks=[],
     excludes=[
         "pytest",
         "tests",

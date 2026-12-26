@@ -58,6 +58,43 @@ def _split_path(rel_path: str) -> list[str]:
     return [part for part in rel_path.replace("\\", "/").split("/") if part and part != "."]
 
 
+def build_tree(rows: Sequence[Sequence]) -> _Node:
+    """Build the sortable node tree off the UI thread."""
+    root = _Node("", "", True)
+    folders: dict[str, _Node] = {"": root}
+    for row in rows:
+        rel_path = str(row[0])
+        parts = _split_path(rel_path)
+        if not parts:
+            continue
+        current = root
+        prefix = ""
+        for part in parts[:-1]:
+            prefix = f"{prefix}/{part}" if prefix else part
+            folder = folders.get(prefix)
+            if folder is None:
+                folder = _Node(part, prefix, True, parent=current)
+                current.children.append(folder)
+                folders[prefix] = folder
+            current = folder
+        current.children.append(
+            _Node(
+                parts[-1],
+                rel_path,
+                False,
+                ext=str(row[1] or ""),
+                size=int(row[2] or 0),
+                mtime_ns=int(row[3] or 0),
+                placeholder=bool(row[4]),
+                parent=current,
+            )
+        )
+    _sort_tree(root)
+    _assign_rows(root)
+    _count_files(root)
+    return root
+
+
 class FileTreeModel(QAbstractItemModel):
     """Hierarchical file index: directories own their children, files are leaves."""
 
@@ -66,44 +103,38 @@ class FileTreeModel(QAbstractItemModel):
         self._root = _Node("", "", True)
 
     def load(self, rows: Sequence[Sequence]) -> None:
+        self.set_root(build_tree(rows))
+
+    def set_root(self, root: _Node) -> None:
         self.beginResetModel()
-        root = _Node("", "", True)
-        folders: dict[str, _Node] = {"": root}
-        for row in rows:
-            rel_path = str(row[0])
-            parts = _split_path(rel_path)
-            if not parts:
-                continue
-            current = root
-            prefix = ""
-            for part in parts[:-1]:
-                prefix = f"{prefix}/{part}" if prefix else part
-                folder = folders.get(prefix)
-                if folder is None:
-                    folder = _Node(part, prefix, True, parent=current)
-                    current.children.append(folder)
-                    folders[prefix] = folder
-                current = folder
-            current.children.append(
-                _Node(
-                    parts[-1],
-                    rel_path,
-                    False,
-                    ext=str(row[1] or ""),
-                    size=int(row[2] or 0),
-                    mtime_ns=int(row[3] or 0),
-                    placeholder=bool(row[4]),
-                    parent=current,
-                )
-            )
-        _sort_tree(root)
-        _assign_rows(root)
-        _count_files(root)
         self._root = root
         self.endResetModel()
 
     def clear(self) -> None:
         self.load([])
+
+    def matching_paths(self, needle: str) -> tuple[set[str], int]:
+        """Collect matching files plus their ancestor folders in one pass."""
+        needle = needle.strip().lower()
+        if not needle:
+            return set(), 0
+        accepted: set[str] = set()
+        files = 0
+        stack = [self._root]
+        while stack:
+            node = stack.pop()
+            if node.is_dir:
+                stack.extend(node.children)
+                continue
+            if needle not in node.rel_path.lower():
+                continue
+            files += 1
+            accepted.add(node.rel_path)
+            parent = node.parent
+            while parent is not None and parent is not self._root:
+                accepted.add(parent.rel_path)
+                parent = parent.parent
+        return accepted, files
 
     @property
     def file_count(self) -> int:
@@ -216,11 +247,38 @@ class PathFilterProxy(QSortFilterProxyModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._needle = ""
+        self._accepted: set[str] | None = None
+        self._matched_files = 0
         self.setSortRole(Qt.ItemDataRole.EditRole)
+
+    @property
+    def matched_files(self) -> int:
+        return self._matched_files
+
+    def setSourceModel(self, model) -> None:  # noqa: N802
+        previous = self.sourceModel()
+        if previous is not None:
+            try:
+                previous.modelReset.disconnect(self._refresh_matches)
+            except (TypeError, RuntimeError):
+                pass
+        super().setSourceModel(model)
+        if model is not None:
+            model.modelReset.connect(self._refresh_matches)
+        self._refresh_matches()
 
     def set_needle(self, needle: str) -> None:
         self._needle = (needle or "").strip().lower()
+        self._refresh_matches()
         self.invalidateFilter()
+
+    def _refresh_matches(self) -> None:
+        model = self.sourceModel()
+        if not self._needle or not isinstance(model, FileTreeModel):
+            self._accepted = None
+            self._matched_files = 0
+            return
+        self._accepted, self._matched_files = model.matching_paths(self._needle)
 
     def _accepts(self, source: QAbstractItemModel, index: QModelIndex) -> bool:
         rel_path = str(index.data(Qt.ItemDataRole.UserRole) or "")
@@ -240,4 +298,6 @@ class PathFilterProxy(QSortFilterProxyModel):
         if source is None:
             return True
         index = source.index(source_row, NAME_COLUMN, source_parent)
+        if self._accepted is not None:
+            return str(index.data(Qt.ItemDataRole.UserRole) or "") in self._accepted
         return self._accepts(source, index)

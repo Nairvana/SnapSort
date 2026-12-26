@@ -38,6 +38,11 @@ def test_backdrop_switches_between_plain_and_aurora(qapp, backdrop) -> None:
         theme.apply_theme(QApplication.instance(), "light", stylesheet=False)
 
 
+def test_backdrop_clip_overshoots_bottom_edge(backdrop) -> None:
+    path = backdrop._clip_path()
+    assert path.boundingRect().bottom() > backdrop.height()
+
+
 def test_backdrop_tracks_window_palette_outside_glass(qapp, backdrop) -> None:
     try:
         theme.apply_theme(qapp, "dark", stylesheet=False)

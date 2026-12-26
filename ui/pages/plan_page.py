@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -16,7 +17,7 @@ from PyQt6.QtWidgets import (
 
 from app.services.plans import PlanService
 from common.format import format_size
-from core.planner import PlanPreview
+from core.planner import PlanPreview, PlannedMove
 from data.db import Database
 from data.repositories import plans as plan_repo
 from data.repositories import settings as settings_repo
@@ -195,7 +196,23 @@ class PlanPage(QWidget):
         if plan is None:
             return
         self.plan_id = plan_id
-        if not keep_preview:
+        if plan["status"] == "draft" and not keep_preview:
+            self.preview = PlanPreview(
+                items=[
+                    PlannedMove(
+                        file_id=int(row["file_id"] or 0),
+                        src_rel=str(row["src_rel"]),
+                        dst_rel=str(row["dst_rel"]),
+                        rule_name="已保存草稿",
+                        size=0,
+                    )
+                    for row in rows
+                    if row["status"] == "pending"
+                ],
+                total_files=len(rows),
+                warnings=["已保存的草稿，执行时会重新校验每个文件"],
+            )
+        elif not keep_preview:
             self.preview = None
         self.model.load(
             [
@@ -223,26 +240,64 @@ class PlanPage(QWidget):
             set_message(self.summary_label, f"生成预览失败：{exc}", "danger")
             return False
 
-        rows = []
-        for item in self.preview.items:
-            rows.append((item.src_rel, item.dst_rel, item.rule_name, "待移动",
-                         "目标名已自动避让" if item.renamed else ""))
-        for skipped in self.preview.skipped:
-            rows.append((skipped.src_rel, "", "", "跳过", skipped.reason))
-        self.model.load(rows)
-
+        self._render_preview(self.preview)
         set_message(
             self.summary_label,
-            f"待移动 {self.preview.move_count} 项（{format_size(self.preview.affected_bytes)}），"
-            f"跳过 {len(self.preview.skipped)} 项，未匹配 {self.preview.unmatched} 项，"
-            f"索引共 {self.preview.total_files} 个文件。"
-            + (f"　提示：{self.preview.warnings[0]}" if self.preview.warnings else ""),
+            self._preview_summary(self.preview),
             "success" if self.preview.items else "warning",
         )
         self.plan_id = None
         self.execute_button.setEnabled(bool(self.preview.items))
         self.undo_button.setEnabled(False)
         return True
+
+    def open_preview(
+        self,
+        workspace_id: int,
+        preview: PlanPreview,
+        *,
+        plan_id: int | None = None,
+        note: str = "",
+    ) -> None:
+        """Show a prepared preview, optionally backed by an already saved draft plan."""
+        if self.workspace_id != workspace_id:
+            self.set_workspace(workspace_id)
+        self.preview = preview
+        self.plan_id = plan_id
+        self._undoing = False
+        self._render_preview(preview)
+        label = f"计划 #{plan_id}（草稿）" if plan_id is not None else "预览"
+        if note:
+            label += f"　{note}"
+        set_message(
+            self.summary_label,
+            f"{label}　{self._preview_summary(preview)}",
+            "success" if preview.items else "warning",
+        )
+        self.execute_button.setEnabled(bool(preview.items))
+        self.undo_button.setEnabled(False)
+
+    def _render_preview(self, preview: PlanPreview) -> None:
+        rows = []
+        for item in preview.items:
+            rows.append((item.src_rel, item.dst_rel, item.rule_name, "待移动",
+                         "目标名已自动避让" if item.renamed else ""))
+        for skipped in preview.skipped:
+            rows.append((skipped.src_rel, "", "", "跳过", skipped.reason))
+        self.model.load(rows)
+
+    def _preview_summary(self, preview: PlanPreview) -> str:
+        base_time = (
+            f"　基准时间 {datetime.fromtimestamp(preview.now):%Y-%m-%d %H:%M}"
+            if preview.now
+            else ""
+        )
+        return (
+            f"待移动 {preview.move_count} 项（{format_size(preview.affected_bytes)}），"
+            f"跳过 {len(preview.skipped)} 项，未匹配 {preview.unmatched} 项，"
+            f"索引共 {preview.total_files} 个文件。{base_time}"
+            + (f"　提示：{preview.warnings[0]}" if preview.warnings else "")
+        )
 
     # ------------------------------------------------------------------ execute
 
@@ -256,7 +311,9 @@ class PlanPage(QWidget):
         if not self._confirm():
             return False
 
-        plan_id = self.service.save_plan(self.workspace_id, self.preview, note="界面生成")
+        plan_id = self.plan_id
+        if plan_id is None:
+            plan_id = self.service.save_plan(self.workspace_id, self.preview, note="界面生成")
         self.plan_id = plan_id
         self._undoing = False
         if not self.controller.start(self.workspace_id, plan_id):
@@ -347,6 +404,16 @@ class PlanPage(QWidget):
 
     def _show_plan(self, plan) -> None:
         status = _PLAN_STATUS_LABELS.get(plan["status"], plan["status"])
+        if plan["status"] == "draft":
+            set_message(
+                self.summary_label,
+                f"计划 #{plan['id']}：草稿，共 {plan['item_count']} 项。"
+                "执行时会重新校验每个文件，可随时撤销。",
+                "warning",
+            )
+            self.execute_button.setEnabled(bool(self.preview and self.preview.items))
+            self.undo_button.setEnabled(False)
+            return
         set_message(
             self.summary_label,
             f"计划 #{plan['id']}：{status}，共 {plan['item_count']} 项。"

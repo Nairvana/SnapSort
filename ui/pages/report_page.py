@@ -112,6 +112,7 @@ class ReportPage(QWidget):
         self.workspace_id: int | None = None
         self.service = ReportService(database)
         self._report: WorkspaceReport | None = None
+        self._needs_reload = False
         self.cards: dict[str, KpiCard] = {}
         self.overview_values: dict[str, QLabel] = {}
         self.section_titles: list[str] = []
@@ -241,12 +242,23 @@ class ReportPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        if self.workspace_id is None:
+        if self._needs_reload:
+            self.reload()
+        elif self.workspace_id is None:
             self.restore()
 
     def set_workspace(self, workspace_id: int | None) -> None:
         self.workspace_id = workspace_id
-        self.reload()
+        if self.isVisible():
+            self.reload()
+        else:
+            self._needs_reload = True
+
+    def reload_if_visible(self) -> None:
+        if self.isVisible():
+            self.reload()
+        else:
+            self._needs_reload = True
 
     def restore(self) -> None:
         with self.database.session() as conn:
@@ -258,6 +270,7 @@ class ReportPage(QWidget):
         return self._report is not None
 
     def reload(self) -> bool:
+        self._needs_reload = False
         if self.workspace_id is None:
             self._show_empty("请先在“扫描”页选择工作区根目录。", "warning")
             return False

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QModelIndex, pyqtSignal
+from PyQt6.QtCore import QModelIndex, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -26,21 +27,30 @@ from data.repositories import settings as settings_repo
 from data.repositories import workspaces as workspace_repo
 from ui.file_open import OpenFileError, open_workspace_file
 from ui.widgets.empty_state import EmptyTreeView
-from ui.widgets.file_tree_model import FileTreeModel, PathFilterProxy
+from ui.widgets.file_tree_model import FileTreeModel, PathFilterProxy, build_tree
 from ui.widgets.messages import set_message
 from ui.widgets.page_header import PageHeader
 from ui.widgets.scan_controller import ScanController
 
 log = logging.getLogger(__name__)
 
+_AUTO_EXPAND_LIMIT = 2000
+_LOAD_POLL_MS = 40
+
 
 class ScanPage(QWidget):
     workspace_changed = pyqtSignal(int)
+    workspace_loaded = pyqtSignal(int)
 
     def __init__(self, database: Database, parent=None) -> None:
         super().__init__(parent)
         self.database = database
         self.workspace_id: int | None = None
+        self._load_generation = 0
+        self._load_result: dict[int, object] = {}
+        self._load_timer = QTimer(self)
+        self._load_timer.setInterval(_LOAD_POLL_MS)
+        self._load_timer.timeout.connect(self._poll_load)
 
         self.model = FileTreeModel(self)
         self.proxy = PathFilterProxy(self)
@@ -53,6 +63,10 @@ class ScanPage(QWidget):
 
         self._build_ui()
         self.restore_last_workspace()
+
+    @property
+    def loading(self) -> bool:
+        return self._load_timer.isActive()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -140,25 +154,17 @@ class ScanPage(QWidget):
 
     def _on_filter_changed(self, text: str) -> None:
         self.proxy.set_needle(text)
-        if text.strip():
+        if text.strip() and self.proxy.matched_files <= _AUTO_EXPAND_LIMIT:
             self.tree.expandAll()
         else:
             self.tree.collapseAll()
         self._update_count()
 
-    def _visible_file_count(self, parent: QModelIndex = QModelIndex()) -> int:
-        total = 0
-        for row in range(self.proxy.rowCount(parent)):
-            index = self.proxy.index(row, 0, parent)
-            if self.model.is_dir_index(self.proxy.mapToSource(index)):
-                total += self._visible_file_count(index)
-            else:
-                total += 1
-        return total
-
     def _update_count(self) -> None:
         if self.filter_edit.text().strip():
-            self.count_label.setText(f"筛选后 {self._visible_file_count()} 条记录")
+            matched = self.proxy.matched_files
+            suffix = "（结果较多，已折叠）" if matched > _AUTO_EXPAND_LIMIT else ""
+            self.count_label.setText(f"筛选后 {matched} 条记录{suffix}")
         else:
             self.count_label.setText(f"{self.model.file_count} 条记录")
 
@@ -194,40 +200,90 @@ class ScanPage(QWidget):
         conn = self.database.connect()
         try:
             workspace = workspace_repo.get(conn, workspace_id)
-            if workspace is None:
-                return
-            entries = files_repo.list_entries(conn, workspace_id)
-            stats = files_repo.stats(conn, workspace_id)
         finally:
             conn.close()
+        if workspace is None:
+            return
 
+        root_path = str(workspace["root_path"])
         self.workspace_id = int(workspace["id"])
-        self.root_edit.setText(workspace["root_path"])
+        self.root_edit.setText(root_path)
         self.root_edit.setCursorPosition(0)
-        self.root_edit.setToolTip(workspace["root_path"])
+        self.root_edit.setToolTip(root_path)
         self.workspace_changed.emit(self.workspace_id)
-        self.model.load(
-            [
-                (
-                    row["rel_path"],
-                    row["ext"],
-                    row["size"],
-                    row["mtime_ns"],
-                    row["is_placeholder"],
-                )
-                for row in entries
-            ]
-        )
+
+        self._load_generation += 1
+        generation = self._load_generation
+        self._load_result.clear()
+        self.model.clear()
         self.tree.collapseAll()
-        self._update_count()
-        missing = not Path(workspace["root_path"]).is_dir()
-        set_message(
-            self.stats_label,
-            f"索引 {stats['total']} 个文件，共 {format_size(stats['total_size'])}"
-            + (f"，云端占位 {stats['placeholders']} 个" if stats["placeholders"] else "")
-            + ("（根目录当前不可访问，扫描前请重新选择）" if missing else ""),
-            "warning" if missing else "neutral",
-        )
+        self.count_label.setText("正在加载索引…")
+        set_message(self.stats_label, "正在加载索引…", "neutral")
+        self._load_timer.start()
+
+        database = self.database
+
+        def worker() -> None:
+            conn = database.connect()
+            try:
+                entries = files_repo.list_entries(conn, workspace_id)
+                stats = files_repo.stats(conn, workspace_id)
+                root = build_tree(
+                    [
+                        (
+                            row["rel_path"],
+                            row["ext"],
+                            row["size"],
+                            row["mtime_ns"],
+                            row["is_placeholder"],
+                        )
+                        for row in entries
+                    ]
+                )
+                self._load_result[generation] = (root_path, stats, root, len(entries))
+            except BaseException as exc:  # surfaced to the UI thread
+                self._load_result[generation] = exc
+            finally:
+                conn.close()
+
+        threading.Thread(
+            target=worker,
+            name=f"snapsort-workspace-{workspace_id}",
+            daemon=True,
+        ).start()
+
+    def _poll_load(self) -> None:
+        if not self._load_result:
+            return
+        generation = self._load_generation
+        result = self._load_result.pop(generation, None)
+        if result is None:
+            return
+        self._load_timer.stop()
+
+        if isinstance(result, BaseException):
+            log.warning("加载工作区索引失败: %s", result)
+            self.count_label.setText("0 条记录")
+            set_message(self.stats_label, f"索引加载失败：{result}", "danger")
+            return
+
+        root_path, stats, root, shown = result
+        self.model.set_root(root)
+        self.tree.collapseAll()
+        if self.filter_edit.text().strip():
+            self._on_filter_changed(self.filter_edit.text())
+        else:
+            self._update_count()
+        missing = not Path(root_path).is_dir()
+        summary = f"索引 {stats['total']} 个文件，共 {format_size(stats['total_size'])}"
+        if stats["placeholders"]:
+            summary += f"，云端占位 {stats['placeholders']} 个"
+        if shown < stats["total"]:
+            summary += f"（仅显示前 {shown} 条）"
+        if missing:
+            summary += "（根目录当前不可访问，扫描前请重新选择）"
+        set_message(self.stats_label, summary, "warning" if missing else "neutral")
+        self.workspace_loaded.emit(int(self.workspace_id))
 
     def restore_last_workspace(self) -> None:
         conn = self.database.connect()

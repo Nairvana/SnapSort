@@ -4,8 +4,9 @@ import pytest
 
 from PyQt6.QtWidgets import QMessageBox
 
-from core.rules import Rule, RuleMatch, default_rules
+from core.rules import Dimension, Rule, RuleMatch, default_rules
 from data.db import Database
+from data.models import IndexedFile
 from data.repositories import rules as rule_repo
 from data.repositories import workspaces
 from ui.pages.rules_page import RuleDialog, RulesPage
@@ -131,6 +132,127 @@ def test_dialog_rejects_inverted_size_range(database, qtbot) -> None:
     dialog.max_mb_spin.setValue(1)
     with pytest.raises(ValueError):
         dialog.build_rule()
+
+
+def test_new_rule_dialog_defaults_to_time_and_type() -> None:
+    dialog = RuleDialog(None)
+    assert dialog.time_mode.currentData() == "calendar"
+    assert dialog.time_grain.currentData() == "year"
+    assert dialog.type_mode.currentData() == "category"
+    assert dialog.parent_mode.currentData() == ""
+    assert dialog.template_edit.text() == "{时间}/{类型}/{name}"
+    assert not dialog.time_grain.isHidden()
+    assert dialog.type_mapping_edit.isHidden()
+
+
+def test_dialog_builds_mapping_and_parent_dimensions(qtbot) -> None:
+    dialog = RuleDialog(None)
+    qtbot.addWidget(dialog)
+    dialog.name_edit.setText("分类")
+    dialog.time_mode.setCurrentIndex(dialog.time_mode.findData("relative"))
+    dialog.type_mode.setCurrentIndex(dialog.type_mode.findData("mapping"))
+    dialog.type_mapping_edit.setPlainText("设计: psd, AI\n文档: doc, pdf")
+    dialog.type_fallback_edit.setText("未分类")
+    dialog.parent_mode.setCurrentIndex(dialog.parent_mode.findData("parent"))
+    dialog.parent_fallback_edit.setText("根目录")
+    dialog.template_edit.setText("{时间}/{类型}/{父目录}/{name}")
+
+    rule = dialog.build_rule()
+    assert [dimension.fn for dimension in rule.dimensions] == [
+        "time.relative",
+        "type.mapping",
+        "path.parent",
+    ]
+    assert rule.dimensions[0].params == {}
+    assert rule.dimensions[1].params["fallback"] == "未分类"
+    assert rule.dimensions[1].params["mapping"][0][0] == "设计"
+    assert rule.dimensions[2].params["fallback"] == "根目录"
+
+    now = 1_800_000_000
+    entry = IndexedFile(
+        1,
+        "Projects/Alpha/a.psd",
+        "a.psd",
+        ".psd",
+        100,
+        (now - 86400) * 1_000_000_000,
+    )
+    assert rule.target_for(entry, now=now) == "最近7天/设计/Alpha/a.psd"
+
+
+def test_dialog_loads_existing_dimensions(qtbot) -> None:
+    source = Rule(
+        3,
+        "分类",
+        10,
+        True,
+        RuleMatch(),
+        "{时间}/{类型}/{父目录}/{name}",
+        (
+            Dimension("时间", "time.calendar", {"grain": "quarter"}),
+            Dimension(
+                "类型",
+                "type.mapping",
+                {
+                    "mapping": [{"label": "设计", "exts": [".psd", ".ai"]}],
+                    "fallback": "未分类",
+                },
+            ),
+            Dimension("父目录", "path.parent", {"fallback": "未分组"}),
+        ),
+    )
+    dialog = RuleDialog(source)
+    qtbot.addWidget(dialog)
+    assert dialog.time_mode.currentData() == "calendar"
+    assert dialog.time_grain.currentData() == "quarter"
+    assert dialog.type_mode.currentData() == "mapping"
+    assert dialog.type_mapping_edit.toPlainText() == "设计: .psd, .ai"
+    assert dialog.type_fallback_edit.text() == "未分类"
+    assert dialog.parent_mode.currentData() == "parent"
+    assert dialog.parent_fallback_edit.text() == "未分组"
+    assert dialog.build_rule().dimensions == source.dimensions
+
+
+def test_dialog_rejects_mapping_without_extensions(qtbot) -> None:
+    dialog = RuleDialog(None)
+    qtbot.addWidget(dialog)
+    dialog.type_mode.setCurrentIndex(dialog.type_mode.findData("mapping"))
+    dialog.type_mapping_edit.setPlainText("设计:")
+    with pytest.raises(ValueError):
+        dialog.build_rule()
+
+
+def test_dialog_rejects_unenabled_dimension_token(qtbot) -> None:
+    dialog = RuleDialog(None)
+    qtbot.addWidget(dialog)
+    dialog.time_mode.setCurrentIndex(0)
+    dialog.type_mode.setCurrentIndex(0)
+    dialog.template_edit.setText("{时间}/{name}")
+    with pytest.raises(ValueError):
+        dialog.build_rule()
+
+
+def test_new_rule_with_dimensions_round_trips_repository(
+    database, workspace_id, qtbot
+) -> None:
+    page = RulesPage(database)
+    qtbot.addWidget(page)
+    page.set_workspace(workspace_id)
+    dialog = RuleDialog(None)
+    qtbot.addWidget(dialog)
+    dialog.name_edit.setText("按月分类")
+    dialog.template_edit.setText("{时间}/{类型}/{name}")
+    source = dialog.build_rule()
+
+    with database.session() as conn:
+        rule_repo.save(conn, workspace_id, source)
+        stored = rule_repo.list_rules(conn, workspace_id)
+
+    assert stored[0].name == "按月分类"
+    assert [dimension.fn for dimension in stored[0].dimensions] == [
+        "time.calendar",
+        "type.category",
+    ]
 
 
 def test_new_rule_from_dialog_is_persisted(database, workspace_id, qtbot, monkeypatch) -> None:
